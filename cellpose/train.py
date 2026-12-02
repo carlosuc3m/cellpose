@@ -14,7 +14,7 @@ import logging
 train_logger = logging.getLogger(__name__)
 
 
-def _loss_fn_seg(lbl, y, device):
+def _loss_fn_seg(lbl, y, device, valid=None):
     """
     Calculates the loss function between true labels lbl and prediction y.
 
@@ -30,6 +30,17 @@ def _loss_fn_seg(lbl, y, device):
     criterion = nn.MSELoss(reduction="mean")
     criterion2 = nn.BCEWithLogitsLoss(reduction="mean")
     veci = 5. * torch.from_numpy(lbl[:, 1:]).to(device)
+    if valid is not None:
+        valid_cpu = np.asarray(valid, dtype=bool)
+        valid = torch.as_tensor(valid_cpu, dtype=torch.bool, device=device)
+        if valid.shape != y[:, -1].shape:
+            raise ValueError("Prepared validity must be one bit per predicted pixel")
+        if not np.any(valid_cpu):
+            raise ValueError("A prepared batch must contain supervised pixels")
+        # Select before reducing so invalid pixels contribute neither gradients nor normalization.
+        foreground = torch.from_numpy(lbl[:, 0] > 0.5).to(device).float()
+        return (criterion(y[:, :2].movedim(1, -1)[valid], veci.movedim(1, -1)[valid]) / 2.
+                + criterion2(y[:, -1][valid], foreground[valid]))
     loss = criterion(y[:, :2], veci)
     loss /= 2.
     loss2 = criterion2(y[:, -1], torch.from_numpy(lbl[:, 0] > 0.5).to(device).float())
@@ -335,7 +346,8 @@ def train_seg(net, train_data=None, train_labels=None, train_files=None,
               save_path=None, save_every=100, save_each=False, nimg_per_epoch=None,
               nimg_test_per_epoch=None, rescale=True, scale_range=None, bsize=224,
               min_train_masks=5, model_name=None, *, on_step=None,
-              on_validation_end=None, validate_each_epoch=False, on_train_begin=None, start_epoch=0):
+              on_validation_end=None, validate_each_epoch=False, on_train_begin=None, start_epoch=0,
+              batch_provider=None):
     """
     Train the network with images for segmentation.
 
@@ -393,35 +405,44 @@ def train_seg(net, train_data=None, train_labels=None, train_files=None,
         normalize_params = models.normalize_default
         normalize_params["normalize"] = normalize
 
-    out = _process_train_test(train_data=train_data, train_labels=train_labels,
-                              train_files=train_files, train_labels_files=train_labels_files,
-                              train_probs=train_probs,
-                              test_data=test_data, test_labels=test_labels,
-                              test_files=test_files, test_labels_files=test_labels_files,
-                              test_probs=test_probs,
-                              load_files=load_files, min_train_masks=min_train_masks,
-                              compute_flows=compute_flows, channels=channels,
-                              channel_axis=channel_axis, rgb=rgb,
-                              normalize_params=normalize_params, device=net.device)
-    (train_data, train_labels, train_files, train_labels_files, train_probs, diam_train,
-     test_data, test_labels, test_files, test_labels_files, test_probs, diam_test,
-     normed) = out
-    # already normalized, do not normalize during training
-    if normed:
-        kwargs = {}
+    if batch_provider is not None:
+        # The provider owns geometry, augmentation and target generation. Diameters
+        # are per original training source, even if it supplies many windows.
+        diameters = np.asarray(batch_provider.source_diameters)
+        nimg, nimg_test = batch_provider.train_count, batch_provider.validation_count
+        if nimg < 1 or nimg_test < 0 or not len(diameters) or not np.all(np.isfinite(diameters) & (diameters > 0)):
+            raise ValueError("Invalid prepared training counts or source diameters")
+        net.diam_labels.data = torch.tensor([diameters.mean()], dtype=torch.float32, device=device)
     else:
-        kwargs = {
-            "normalize_params": normalize_params,
-            "channels": channels,
-            "channel_axis": channel_axis,
-            "rgb": rgb
-        }
-    
-    net.diam_labels.data = torch.Tensor([diam_train.mean()]).to(device)
+        out = _process_train_test(train_data=train_data, train_labels=train_labels,
+                                  train_files=train_files, train_labels_files=train_labels_files,
+                                  train_probs=train_probs,
+                                  test_data=test_data, test_labels=test_labels,
+                                  test_files=test_files, test_labels_files=test_labels_files,
+                                  test_probs=test_probs,
+                                  load_files=load_files, min_train_masks=min_train_masks,
+                                  compute_flows=compute_flows, channels=channels,
+                                  channel_axis=channel_axis, rgb=rgb,
+                                  normalize_params=normalize_params, device=net.device)
+        (train_data, train_labels, train_files, train_labels_files, train_probs, diam_train,
+         test_data, test_labels, test_files, test_labels_files, test_probs, diam_test,
+         normed) = out
+        # already normalized, do not normalize during training
+        if normed:
+            kwargs = {}
+        else:
+            kwargs = {
+                "normalize_params": normalize_params,
+                "channels": channels,
+                "channel_axis": channel_axis,
+                "rgb": rgb
+            }
 
-    nimg = len(train_data) if train_data is not None else len(train_files)
-    nimg_test = len(test_data) if test_data is not None else None
-    nimg_test = len(test_files) if test_files is not None else nimg_test
+        net.diam_labels.data = torch.Tensor([diam_train.mean()]).to(device)
+
+        nimg = len(train_data) if train_data is not None else len(train_files)
+        nimg_test = len(test_data) if test_data is not None else None
+        nimg_test = len(test_files) if test_files is not None else nimg_test
     nimg_per_epoch = nimg if nimg_per_epoch is None else nimg_per_epoch
     nimg_test_per_epoch = nimg_test if nimg_test_per_epoch is None else nimg_test_per_epoch
 
@@ -484,20 +505,24 @@ def train_seg(net, train_data=None, train_labels=None, train_files=None,
         for k in range(0, nimg_per_epoch, batch_size):
             kend = min(k + batch_size, nimg_per_epoch)
             inds = rperm[k:kend]
-            imgs, lbls = _get_batch(inds, data=train_data, labels=train_labels,
-                                    files=train_files, labels_files=train_labels_files,
-                                    **kwargs)
-            diams = np.array([diam_train[i] for i in inds])
-            rsc = diams / net.diam_mean.item() if rescale else np.ones(
-                len(diams), "float32")
-            # augmentations
-            imgi, lbl = transforms.random_rotate_and_resize(imgs, Y=lbls, rescale=rsc,
-                                                            scale_range=scale_range,
-                                                            xy=(bsize, bsize))[:2]
+            valid = None
+            if batch_provider is not None:
+                imgi, lbl, valid = batch_provider.batch("train", inds, iepoch)
+            else:
+                imgs, lbls = _get_batch(inds, data=train_data, labels=train_labels,
+                                        files=train_files, labels_files=train_labels_files,
+                                        **kwargs)
+                diams = np.array([diam_train[i] for i in inds])
+                rsc = diams / net.diam_mean.item() if rescale else np.ones(
+                    len(diams), "float32")
+                # augmentations
+                imgi, lbl = transforms.random_rotate_and_resize(imgs, Y=lbls, rescale=rsc,
+                                                                scale_range=scale_range,
+                                                                xy=(bsize, bsize))[:2]
             # network and loss optimization
             X = torch.from_numpy(imgi).to(device)
             y = net(X)[0]
-            loss = _loss_fn_seg(lbl, y, device)
+            loss = _loss_fn_seg(lbl, y, device, valid)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
@@ -517,7 +542,7 @@ def train_seg(net, train_data=None, train_labels=None, train_files=None,
 
         if validate_each_epoch or iepoch == 5 or iepoch % 10 == 0:
             lavgt = 0.
-            if test_data is not None or test_files is not None:
+            if nimg_test:
                 np.random.seed(42)
                 if nimg_test != nimg_test_per_epoch:
                     rperm = np.random.choice(np.arange(0, nimg_test),
@@ -528,19 +553,23 @@ def train_seg(net, train_data=None, train_labels=None, train_files=None,
                     with torch.no_grad():
                         net.eval()
                         inds = rperm[ibatch:ibatch + batch_size]
-                        imgs, lbls = _get_batch(inds, data=test_data,
-                                                labels=test_labels, files=test_files,
-                                                labels_files=test_labels_files,
-                                                **kwargs)
-                        diams = np.array([diam_test[i] for i in inds])
-                        rsc = diams / net.diam_mean.item() if rescale else np.ones(
-                            len(diams), "float32")
-                        imgi, lbl = transforms.random_rotate_and_resize(
-                            imgs, Y=lbls, rescale=rsc, scale_range=scale_range,
-                            xy=(bsize, bsize))[:2]
+                        valid = None
+                        if batch_provider is not None:
+                            imgi, lbl, valid = batch_provider.batch("val", inds, iepoch)
+                        else:
+                            imgs, lbls = _get_batch(inds, data=test_data,
+                                                    labels=test_labels, files=test_files,
+                                                    labels_files=test_labels_files,
+                                                    **kwargs)
+                            diams = np.array([diam_test[i] for i in inds])
+                            rsc = diams / net.diam_mean.item() if rescale else np.ones(
+                                len(diams), "float32")
+                            imgi, lbl = transforms.random_rotate_and_resize(
+                                imgs, Y=lbls, rescale=rsc, scale_range=scale_range,
+                                xy=(bsize, bsize))[:2]
                         X = torch.from_numpy(imgi).to(device)
                         y = net(X)[0]
-                        loss = _loss_fn_seg(lbl, y, device)
+                        loss = _loss_fn_seg(lbl, y, device, valid)
                         test_loss = loss.item()
                         test_loss *= len(imgi)
                         lavgt += test_loss
@@ -549,6 +578,9 @@ def train_seg(net, train_data=None, train_labels=None, train_files=None,
                 if on_validation_end is not None:
                     on_validation_end(epoch=iepoch + 1, step=step, total_steps=total_steps,
                                       train_loss=float(train_losses[iepoch]), val_loss=float(lavgt))
+            elif batch_provider is not None and on_validation_end is not None:
+                on_validation_end(epoch=iepoch + 1, step=step, total_steps=total_steps,
+                                  train_loss=float(train_losses[iepoch]), val_loss=None)
             lavg /= nsum
             train_logger.info(
                 f"{iepoch}, train_loss={lavg:.4f}, test_loss={lavgt:.4f}, LR={LR[iepoch]:.6f}, time {time.time()-t0:.2f}s"
@@ -575,7 +607,7 @@ def train_size(net, pretrained_model, train_data=None, train_labels=None,
                min_train_masks=5, channels=None, channel_axis=None, rgb=False,
                normalize=True, nimg_per_epoch=None, nimg_test_per_epoch=None,
                batch_size=64, scale_range=1.0, bsize=512, l2_regularization=1.0,
-               n_epochs=10):
+               n_epochs=10, *, batch_provider=None):
     """Train the size model.
 
     Args:
@@ -613,32 +645,35 @@ def train_size(net, pretrained_model, train_data=None, train_labels=None,
         normalize_params = models.normalize_default
         normalize_params["normalize"] = normalize
 
-    out = _process_train_test(
-        train_data=train_data, train_labels=train_labels, train_files=train_files,
-        train_labels_files=train_labels_files, train_probs=train_probs,
-        test_data=test_data, test_labels=test_labels, test_files=test_files,
-        test_labels_files=test_labels_files, test_probs=test_probs,
-        load_files=load_files, min_train_masks=min_train_masks, compute_flows=False,
-        channels=channels, channel_axis=channel_axis, normalize_params=normalize_params,
-        device=net.device)
-    (train_data, train_labels, train_files, train_labels_files, train_probs, diam_train,
-     test_data, test_labels, test_files, test_labels_files, test_probs, diam_test,
-     normed) = out
-
-    # already normalized, do not normalize during training
-    if normed:
-        kwargs = {}
+    if batch_provider is not None:
+        nimg, nimg_test = batch_provider.train_count, 0
     else:
-        kwargs = {
-            "normalize_params": normalize_params,
-            "channels": channels,
-            "channel_axis": channel_axis,
-            "rgb": rgb
-        }
+        out = _process_train_test(
+            train_data=train_data, train_labels=train_labels, train_files=train_files,
+            train_labels_files=train_labels_files, train_probs=train_probs,
+            test_data=test_data, test_labels=test_labels, test_files=test_files,
+            test_labels_files=test_labels_files, test_probs=test_probs,
+            load_files=load_files, min_train_masks=min_train_masks, compute_flows=False,
+            channels=channels, channel_axis=channel_axis, normalize_params=normalize_params,
+            device=net.device)
+        (train_data, train_labels, train_files, train_labels_files, train_probs, diam_train,
+         test_data, test_labels, test_files, test_labels_files, test_probs, diam_test,
+         normed) = out
 
-    nimg = len(train_data) if train_data is not None else len(train_files)
-    nimg_test = len(test_data) if test_data is not None else None
-    nimg_test = len(test_files) if test_files is not None else nimg_test
+        # already normalized, do not normalize during training
+        if normed:
+            kwargs = {}
+        else:
+            kwargs = {
+                "normalize_params": normalize_params,
+                "channels": channels,
+                "channel_axis": channel_axis,
+                "rgb": rgb
+            }
+
+        nimg = len(train_data) if train_data is not None else len(train_files)
+        nimg_test = len(test_data) if test_data is not None else None
+        nimg_test = len(test_files) if test_files is not None else nimg_test
     nimg_per_epoch = nimg if nimg_per_epoch is None else nimg_per_epoch
     nimg_test_per_epoch = nimg_test if nimg_test_per_epoch is None else nimg_test_per_epoch
 
@@ -659,11 +694,14 @@ def train_size(net, pretrained_model, train_data=None, train_labels=None,
         for ibatch in range(0, nimg_per_epoch, batch_size):
             inds_batch = np.arange(ibatch, min(nimg_per_epoch, ibatch + batch_size))
             inds = rperm[inds_batch]
-            imgs, lbls = _get_batch(inds, data=train_data, labels=train_labels,
-                                    files=train_files, **kwargs)
-            diami = diam_train[inds].copy()
-            imgi, lbl, scale = transforms.random_rotate_and_resize(
-                imgs, scale_range=scale_range, xy=(bsize, bsize))
+            if batch_provider is not None:
+                imgi, diami, scale = batch_provider.size_batch(inds, iepoch, bsize, scale_range)
+            else:
+                imgs, lbls = _get_batch(inds, data=train_data, labels=train_labels,
+                                        files=train_files, **kwargs)
+                diami = diam_train[inds].copy()
+                imgi, lbl, scale = transforms.random_rotate_and_resize(
+                    imgs, scale_range=scale_range, xy=(bsize, bsize))
             imgi = torch.from_numpy(imgi).to(device)
             with torch.no_grad():
                 feat = net(imgi)[1]
